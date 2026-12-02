@@ -30,6 +30,12 @@ import torch
 import folder_paths
 import comfy.utils
 from comfy.patcher_extension import CallbacksMP
+
+try:
+    from comfy.model_prefetch import pause_malloc_graph as _pause_malloc_graph
+except ImportError:  # a ComfyUI without the model compiler
+    import contextlib
+    _pause_malloc_graph = contextlib.nullcontext
 from comfy.ldm.minimax.model import (
     AUDIO_COND_TIMESTEP,
     PackedLayout,
@@ -109,7 +115,11 @@ def _mask_runtime(cached, mask, x):
     key = (x.device.type, x.device.index, x.dtype)
     if cached is not None and cached[0] is mask and cached[1] == key:
         return cached
-    return (mask, key, mask.to(device=x.device, dtype=x.dtype))
+    # The mask copy outlives the block it is made in, so keep it out of the
+    # model compiler's per-block allocation plan.
+    with _pause_malloc_graph():
+        device_mask = mask.to(device=x.device, dtype=x.dtype)
+    return (mask, key, device_mask)
 
 
 class MaskContext:
@@ -395,8 +405,11 @@ def _make_linear_wrapper(prev_forward, mask_context, a_cat, b_cat, lokr_specs, k
                 # delta is no longer added to, so drop it before allocating the
                 # replacement; the dict then holds one device's worth at most.
                 cache.clear()
-                runtime = (a_cat.to(device=x.device, dtype=x.dtype).T,
-                           b_cat.to(device=x.device, dtype=x.dtype).T)
+                # The copies live for the whole run, so keep them out of the
+                # model compiler's per-block allocation plan.
+                with _pause_malloc_graph():
+                    runtime = (a_cat.to(device=x.device, dtype=x.dtype).T,
+                               b_cat.to(device=x.device, dtype=x.dtype).T)
                 cache[key] = runtime
             a_t, b_t = runtime
             if mask is None:
@@ -407,9 +420,10 @@ def _make_linear_wrapper(prev_forward, mask_context, a_cat, b_cat, lokr_specs, k
             cached = lokr_cache.get(key)
             if cached is None:
                 lokr_cache.clear()
-                cached = [(w1.to(device=x.device, dtype=x.dtype),
-                           w2.to(device=x.device, dtype=x.dtype))
-                          for w1, w2 in lokr_specs]
+                with _pause_malloc_graph():
+                    cached = [(w1.to(device=x.device, dtype=x.dtype),
+                               w2.to(device=x.device, dtype=x.dtype))
+                              for w1, w2 in lokr_specs]
                 lokr_cache[key] = cached
             if mask is None:
                 for w1, w2 in cached:
